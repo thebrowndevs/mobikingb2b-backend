@@ -21,6 +21,7 @@ import { Payment } from "../../models/payment.model.js";
 import { confirmOrderPaymentLogic, cancelPendingPaymentsForOrder, recalculateOrderRefundTotals } from "../../services/payment.service.js";
 import { PartialRequests } from "../../models/partialOrderRequests.model.js";
 import { getShiprocketOrderDetails, createShiprocketReturnOrder } from "../../services/shiprocket.service.js";
+import { buildOrderInvoiceData, buildProformaInvoiceData } from "../../utils/invoiceCalculator.js";
 
 const syncProductStock = async (productId, session) => {
     const variants = await Variant.find({ productId }).session(session);
@@ -1964,6 +1965,73 @@ export const reopenPartialReturnRequest = asyncHandler(async (req, res) => {
 
     return res.status(200).json(
         new ApiResponse(200, { partialRequest: updatedRequest }, "Partial return request reopened successfully")
+    );
+});
+
+export const getOrderInvoiceData = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const isObjectId = mongoose.Types.ObjectId.isValid(id);
+    const query = isObjectId ? { _id: id } : { orderId: String(id) };
+
+    const order = await Order.findOne(query)
+        .populate("items.productId", "fullName name hsn gst")
+        .lean();
+
+    if (!order) {
+        throw new ApiError(404, "Order not found");
+    }
+
+    if (req.user?.role === "user" && String(order.userId?._id || order.userId) !== String(req.user._id)) {
+        throw new ApiError(403, "Not authorized to access this invoice");
+    }
+
+    // Compute accurate paid amount from Payment records (with fallback to order.amountPaid)
+    const paidPayments = await Payment.find({
+        orderRef: order._id,
+        status: "Paid",
+    }).select("amount").lean();
+
+    const paidFromPayments = paidPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
+    const paidAmount = paidFromPayments > 0 ? paidFromPayments : Number(order.amountPaid || 0);
+
+    const invoiceData = buildOrderInvoiceData(order, paidAmount);
+
+    return res.status(200).json(
+        new ApiResponse(200, invoiceData, "Order invoice data fetched successfully")
+    );
+});
+
+export const getOrderProformaData = asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    const { paymentId } = req.query;
+    const isObjectId = mongoose.Types.ObjectId.isValid(id);
+    const query = isObjectId ? { _id: id } : { orderId: String(id) };
+
+    const order = await Order.findOne(query)
+        .populate("items.productId", "fullName name")
+        .populate("userId", "name business.businessName business.gstNumber")
+        .lean();
+
+    if (!order) {
+        throw new ApiError(404, "Order not found");
+    }
+
+    if (req.user?.role === "user" && String(order.userId?._id || order.userId) !== String(req.user._id)) {
+        throw new ApiError(403, "Not authorized to access this proforma invoice");
+    }
+
+    const paidPayments = await Payment.find({
+        orderRef: order._id,
+        status: "Paid",
+    })
+        .select("amount method gateway paidAt createdAt status")
+        .sort({ paidAt: 1, createdAt: 1 })
+        .lean();
+
+    const proformaData = buildProformaInvoiceData(order, paidPayments, paymentId || null);
+
+    return res.status(200).json(
+        new ApiResponse(200, proformaData, "Order proforma invoice data fetched successfully")
     );
 });
 

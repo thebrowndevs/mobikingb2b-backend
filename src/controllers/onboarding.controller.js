@@ -8,14 +8,20 @@ import { asyncHandler } from "../utils/asyncHandler.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+const hasBusinessAddress = (user) => {
+    const addr = user?.business?.regsiteredAddress;
+    return Boolean(addr?.street?.trim() && addr?.city?.trim() && addr?.state?.trim() && addr?.pinCode?.trim());
+};
+
 /**
  * Derives the current onboarding step from user data (no extra DB field).
- *   0 → account exists, business not yet filled
- *   1 → business done, no warehouse address
- *   2 → fully onboarded
+ *   0 → account exists, basic business profile not yet saved
+ *   1 → basic business profile saved, but missing business address or warehouse address (can surf/cart, blocked at checkout)
+ *   2 → fully onboarded (business details + business address + warehouse address)
  */
 const deriveStep = (user) => {
     if (!user.business?.active) return 0;
+    if (!hasBusinessAddress(user)) return 1;
     if (!user.address || user.address.length === 0) return 1;
     return 2;
 };
@@ -69,6 +75,7 @@ export const getOnboardingStatus = asyncHandler(async (req, res) => {
     return res.json(
         new ApiResponse(200, {
             step,
+            hasBusinessAddress: hasBusinessAddress(user),
             business: user.business,
             addresses: user.address,
             name: user.name,
@@ -291,33 +298,44 @@ export const saveBusinessDetails = asyncHandler(async (req, res) => {
         businessEmail,
         registeredAddress,
         gstData,
+        allowPartial = false,
     } = req.body;
 
     if (!businessName?.trim()) {
         throw new ApiError(400, "Business name is required");
     }
-    if (!registeredAddress?.street || !registeredAddress?.city || !registeredAddress?.state || !registeredAddress?.pinCode) {
-        throw new ApiError(400, "Registered address (street, city, state, pinCode) is required");
-    }
 
     const isGstPath = !!gstNumber;
+    const hasAddress = Boolean(
+        registeredAddress?.street?.trim() &&
+        registeredAddress?.city?.trim() &&
+        registeredAddress?.state?.trim() &&
+        registeredAddress?.pinCode?.trim()
+    );
+
+    if (!allowPartial && !hasAddress) {
+        throw new ApiError(400, "Registered address (street, city, state, pinCode) is required");
+    }
 
     const businessUpdate = {
         "business.active": true,
         "business.businessName": businessName.trim(),
         "business.businessPhone": businessPhone?.trim() || "",
         "business.businessEmail": businessEmail?.trim() || "",
-        "business.regsiteredAddress": {
-            street: registeredAddress.street,
-            street2: registeredAddress.street2 || "",
-            city: registeredAddress.city,
-            state: registeredAddress.state,
-            pinCode: registeredAddress.pinCode,
-            country: registeredAddress.country || "India",
-        },
         // ✅ Sync business name → user.name (website → user name only, one-way)
         "name": businessName.trim(),
     };
+
+    if (registeredAddress && (hasAddress || allowPartial)) {
+        businessUpdate["business.regsiteredAddress"] = {
+            street: registeredAddress.street?.trim() || "",
+            street2: registeredAddress.street2?.trim() || "",
+            city: registeredAddress.city?.trim() || "",
+            state: registeredAddress.state?.trim() || "",
+            pinCode: registeredAddress.pinCode?.trim() || "",
+            country: registeredAddress.country?.trim() || "India",
+        };
+    }
 
     if (isGstPath) {
         businessUpdate["business.gstNumber"] = gstNumber.trim().toUpperCase();
@@ -338,6 +356,7 @@ export const saveBusinessDetails = asyncHandler(async (req, res) => {
     return res.json(
         new ApiResponse(200, {
             step: deriveStep(updatedUser),
+            hasBusinessAddress: hasBusinessAddress(updatedUser),
             business: updatedUser.business,
         }, "Business details saved successfully")
     );

@@ -55,7 +55,9 @@ import {
     reopenPartialReturnRequest,
     sendPartialReturnReply,
     getPartialReturnRequestsByOrderId,
-    initiateOrderRefund
+    initiateOrderRefund,
+    getOrderInvoiceData,
+    getOrderProformaData
 } from "../controllers/v2/order.controller.js";
 import {
     assignPartialReturnCourier,
@@ -98,6 +100,8 @@ router.route("/manual-ship/status").post(verifyJWT, updateManualShippingStatus);
 router.route("/:id/update-items").put(verifyJWT, updateOrderItems);
 router.route("/:id/toggle-lock").post(verifyJWT, toggleOrderLock);
 router.route("/:id/activity").get(verifyJWT, getOrderActivity);
+router.route("/:id/invoice-data").get(verifyJWT, getOrderInvoiceData);
+router.route("/:id/proforma-data").get(verifyJWT, getOrderProformaData);
 router.route("/:_id").put(verifyJWT, updateOrder);
 router.route("/items/add").post(verifyJWT, addItemQuantityInOrder);
 router.route("/items/remove").post(verifyJWT, removeItemQuantityInOrder);
