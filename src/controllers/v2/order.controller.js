@@ -138,8 +138,12 @@ async function adjustStock(
                     isScratchy: true
                 });
             } else {
+                const variantQuery = item.variantId
+                    ? { _id: item.variantId }
+                    : { productId, name: variantKey };
+
                 const variant = await Variant.findOneAndUpdate(
-                    { _id: item.variantId },
+                    variantQuery,
                     { $inc: { availableStock: qty, totalStock: qty } },
                     { new: true, session }
                 );
@@ -158,17 +162,32 @@ async function adjustStock(
                         item.purchaseSetId = fallbackSetId;
                     }
 
+                    // Distribute restoration across purchaseSets strictly capped at qty
+                    let remainingToRestore = qty;
                     for (const alloc of item.purchaseSets) {
+                        if (remainingToRestore <= 0) break;
+                        const restoreQty = Math.min(remainingToRestore, Math.max(0, Math.floor(Number(alloc.quantity || 0))));
+                        if (restoreQty <= 0) continue;
+
                         if (alloc.purchaseSetId) {
                             const set = variant.purchaseSets.id(alloc.purchaseSetId);
                             if (set) {
-                                set.remainingStock += alloc.quantity;
-                                set.availableStock += alloc.quantity;
+                                set.remainingStock += restoreQty;
+                                set.availableStock += restoreQty;
+                                remainingToRestore -= restoreQty;
+                                continue;
                             }
-                        } else if (variant.purchaseSets.length > 0) {
-                            variant.purchaseSets[0].remainingStock += alloc.quantity;
-                            variant.purchaseSets[0].availableStock += alloc.quantity;
                         }
+                        if (variant.purchaseSets.length > 0) {
+                            variant.purchaseSets[0].remainingStock += restoreQty;
+                            variant.purchaseSets[0].availableStock += restoreQty;
+                            remainingToRestore -= restoreQty;
+                        }
+                    }
+
+                    if (remainingToRestore > 0 && variant.purchaseSets.length > 0) {
+                        variant.purchaseSets[0].remainingStock += remainingToRestore;
+                        variant.purchaseSets[0].availableStock += remainingToRestore;
                     }
 
                     await variant.save({ session });
@@ -187,6 +206,8 @@ async function adjustStock(
                         category: "physical",
                         variantId: variant._id,
                         variantName: variant.name,
+                        purchasePrice: Number(item.purchasePrice || 0),
+                        sellingPrice: Math.max(0, Number(item.price || 0) - Number(item.discount || 0)),
                         quantity: qty,
                         previousStock: previousAvailable,
                         updatedStock: variant.availableStock,
@@ -1020,57 +1041,95 @@ export const raisePartialReturnRequest = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Order not found");
     }
 
+    // Ownership check for customer requests
+    if (req.user?.role === "user" && String(order.userId) !== String(req.user._id)) {
+        throw new ApiError(403, "You are not authorized to raise a return on this order");
+    }
+
     if (order.status !== "Delivered") {
         throw new ApiError(403, "Only delivered orders can be returned");
     }
 
     let validatedItems = [];
     for (const reqItem of items) {
-        const matchedItem = order.items.find((it, index) => {
-            return (reqItem?._id ? it?._id?.toString() == reqItem?._id?.toString() : false) ||
-                (reqItem?.index
-                    ? (it?.index == reqItem?.index || index == reqItem?.index) : false
-                ) ||
-                (reqItem?.productId ? (
-                    (
-                        it?.productId?._id?.toString() == reqItem?.productId?.toString() ||
-                        it?.productId?._id?.toString() == reqItem?.productId?._id?.toString() ||
-                        it?.productId?.toString() == reqItem?.productId?.toString()
-                    ) &&
-                    it?.variantName == reqItem?.variantName) &&
-                    (it?.isScratchy?.toString() == reqItem?.isScratchy?.toString())
-                    : false
-                )
-            // ||
-            // (reqItem.productId && (it.productId?._id?.toString() === reqItem.productId.toString() ||
-            //     it.productId?.toString() === reqItem.productId.toString()) &&
-            //     (it.variantName === reqItem.variantName))
+        const matchedIndex = order.items.findIndex((it, index) => {
+            if (reqItem?._id && it?._id?.toString() === reqItem._id.toString()) return true;
+            if (reqItem?.index !== undefined && reqItem?.index !== null && (it?.index === Number(reqItem.index) || index === Number(reqItem.index))) {
+                return true;
+            }
+            if (reqItem?.productId) {
+                const sameProduct =
+                    it?.productId?._id?.toString() === reqItem?.productId?.toString() ||
+                    it?.productId?._id?.toString() === reqItem?.productId?._id?.toString() ||
+                    it?.productId?.toString() === reqItem?.productId?.toString();
+                return sameProduct &&
+                    it?.variantName === reqItem?.variantName &&
+                    Boolean(it?.isScratchy) === Boolean(reqItem?.isScratchy);
+            }
+            return false;
         });
+
+        const matchedItem = matchedIndex !== -1 ? order.items[matchedIndex] : null;
 
         if (!matchedItem) {
             throw new ApiError(400, `Item ${reqItem.fullName || reqItem?.productId?.fullName || 'selected'} not found in order`);
         }
 
-        if (matchedItem.isReturned || matchedItem.returnStatus == "Returned" || matchedItem.returnStatus === "Pending" || matchedItem.returnStatus == "Accepted"
-            || matchedItem.partialReturnRequest
-        ) {
-            throw new ApiError(400, `Item "${matchedItem.fullName || matchedItem?.productId?.fullName}" has already been returned or has an active return request`);
+        const alreadyReturnedQty = Math.max(0, Math.floor(Number(matchedItem.returnQuantity || 0)));
+        const hasPendingRequest = matchedItem.returnStatus === "Pending" && Boolean(matchedItem.partialReturnRequest);
+        const remainingReturnableQty = Math.max(0, Number(matchedItem.quantity || 0) - alreadyReturnedQty);
+
+        if (hasPendingRequest) {
+            throw new ApiError(400, `Item "${matchedItem.fullName || matchedItem?.productId?.fullName}" already has an active pending return request`);
         }
 
-        if (reqItem.quantity > matchedItem.quantity) {
-            throw new ApiError(400, `Return quantity (${reqItem.quantity}) cannot exceed ordered quantity (${matchedItem.quantity}) for ${matchedItem?.productId?.fullName}`);
+        if (remainingReturnableQty <= 0) {
+            throw new ApiError(400, `Item "${matchedItem.fullName || matchedItem?.productId?.fullName}" has already been fully returned`);
+        }
+
+        const reqQty = Math.floor(Number(reqItem.quantity));
+        if (!Number.isInteger(reqQty) || reqQty <= 0) {
+            throw new ApiError(400, `Valid return quantity (>= 1) is required for ${matchedItem?.fullName || matchedItem?.productId?.fullName}`);
+        }
+
+        if (reqQty > remainingReturnableQty) {
+            throw new ApiError(400, `Return quantity (${reqQty}) cannot exceed remaining returnable quantity (${remainingReturnableQty}) for ${matchedItem?.fullName || matchedItem?.productId?.fullName}`);
+        }
+
+        // Build proportional purchaseSets slice totaling reqQty (for accurate FIFO batch restock)
+        let remainingSlice = reqQty;
+        const slicedPurchaseSets = [];
+        for (const alloc of (matchedItem.purchaseSets || [])) {
+            if (remainingSlice <= 0) break;
+            const take = Math.min(remainingSlice, Math.max(0, Math.floor(Number(alloc.quantity || 0))));
+            if (take > 0) {
+                slicedPurchaseSets.push({
+                    purchaseSetId: alloc.purchaseSetId,
+                    quantity: take,
+                    price: alloc.price
+                });
+                remainingSlice -= take;
+            }
         }
 
         validatedItems.push({
-            index: matchedItem?.index || reqItem?.index,
+            index: matchedItem?.index !== undefined ? matchedItem.index : matchedIndex,
             productId: matchedItem.productId?._id || matchedItem.productId,
-            sku: matchedItem?.sku || matchedItem?._id,
+            variantId: matchedItem.variantId?._id || matchedItem.variantId,
+            sku: matchedItem?.sku || String(matchedItem?._id || ""),
             fullName: matchedItem?.fullName || matchedItem?.productId?.fullName,
             basePrice: matchedItem?.basePrice,
             variantName: matchedItem?.variantName,
-            quantity: reqItem.quantity,
-            isScratchy: matchedItem?.isScratchy,
-            price: matchedItem?.price,
+            quantity: reqQty,
+            isScratchy: Boolean(matchedItem?.isScratchy),
+            price: Number(matchedItem?.price || 0),
+            discount: Number(matchedItem?.discount || 0),
+            discountPercent: Number(matchedItem?.discountPercent || 0),
+            discountType: matchedItem?.discountType || "flat",
+            gst: Number(matchedItem?.gst || 0),
+            purchasePrice: Number(matchedItem?.purchasePrice || 0),
+            purchaseSetId: matchedItem?.purchaseSetId,
+            purchaseSets: slicedPurchaseSets,
             returnStatus: "Pending"
         });
     }
@@ -1124,20 +1183,19 @@ export const raisePartialReturnRequest = asyncHandler(async (req, res) => {
 
     for (const reqItem of validatedItems) {
         const itemIdx = order.items.findIndex((it, index) => {
-            return (reqItem?._id ? it?._id?.toString() == reqItem?._id?.toString() : false) ||
-                (reqItem?.index
-                    ? (it?.index == reqItem?.index || index == reqItem?.index) : false
-                ) ||
-                (reqItem?.productId ? (
-                    (
-                        it?.productId?._id?.toString() == reqItem?.productId?.toString() ||
-                        it?.productId?._id?.toString() == reqItem?.productId?._id?.toString() ||
-                        it?.productId?.toString() == reqItem?.productId?.toString()
-                    ) &&
-                    it?.variantName == reqItem?.variantName) &&
-                    (it?.isScratchy?.toString() == reqItem?.isScratchy?.toString())
-                    : false
-                );
+            if (reqItem?.index !== undefined && reqItem?.index !== null && (it?.index === Number(reqItem.index) || index === Number(reqItem.index))) {
+                return true;
+            }
+            if (reqItem?.productId) {
+                const sameProduct =
+                    it?.productId?._id?.toString() === reqItem?.productId?.toString() ||
+                    it?.productId?._id?.toString() === reqItem?.productId?._id?.toString() ||
+                    it?.productId?.toString() === reqItem?.productId?.toString();
+                return sameProduct &&
+                    it?.variantName === reqItem?.variantName &&
+                    Boolean(it?.isScratchy) === Boolean(reqItem?.isScratchy);
+            }
+            return false;
         });
 
         // console.log("itemIdx: ", itemIdx)
@@ -1146,7 +1204,6 @@ export const raisePartialReturnRequest = asyncHandler(async (req, res) => {
             order.items[itemIdx].product_id = reqItem?.product_id;
             order.items[itemIdx].partialReturnRequest = partialRequest._id;
             order.items[itemIdx].returnStatus = "Pending";
-            order.items[itemIdx].returnQuantity = reqItem?.quantity;
         }
     }
 
@@ -1240,7 +1297,14 @@ export const getPaginatedPartialRequests = asyncHandler(async (req, res) => {
         PartialRequests.countDocuments({ ...baseFilter, status: "Hold" }),
     ]);
 
-    const totalPages = Math.ceil((status && status !== "all" ? requests.length : totalCount) / parsedLimit);
+    const filteredCountMap = {
+        Pending: pendingCount,
+        Accepted: acceptedCount,
+        Rejected: rejectedCount,
+        Hold: holdCount,
+    };
+    const activeTotal = (status && status !== "all") ? (filteredCountMap[status] ?? 0) : totalCount;
+    const totalPages = Math.max(1, Math.ceil(activeTotal / parsedLimit));
 
     return res.status(200).json(
         new ApiResponse(200, {
@@ -1265,6 +1329,10 @@ export const getPaginatedPartialRequests = asyncHandler(async (req, res) => {
    rejectPartialReturnRequest (v2)
 ───────────────────────────────────────────────────────────────────── */
 export const rejectPartialReturnRequest = asyncHandler(async (req, res) => {
+    if (req.user?.role === "user") {
+        throw new ApiError(403, "Only admin/staff can reject partial return requests");
+    }
+
     const { requestId, reason } = req.body;
 
     if (!requestId || !mongoose.Types.ObjectId.isValid(requestId)) {
@@ -1293,8 +1361,8 @@ export const rejectPartialReturnRequest = asyncHandler(async (req, res) => {
     if (order) {
         order.items.forEach(it => {
             if (it.partialReturnRequest?.toString() === partialRequest._id.toString()) {
-                it.returnStatus = "Rejected";
-                it.returnQuantity = undefined;
+                const prevReturned = Math.max(0, Math.floor(Number(it.returnQuantity || 0)));
+                it.returnStatus = prevReturned > 0 ? "Partially Returned" : "Rejected";
                 it.partialReturnRequest = undefined;
             }
         });
@@ -1311,6 +1379,10 @@ export const rejectPartialReturnRequest = asyncHandler(async (req, res) => {
    holdPartialReturnRequest (v2)
 ───────────────────────────────────────────────────────────────────── */
 export const holdPartialReturnRequest = asyncHandler(async (req, res) => {
+    if (req.user?.role === "user") {
+        throw new ApiError(403, "Only admin/staff can place partial return requests on hold");
+    }
+
     const { requestId } = req.body;
 
     if (!requestId || !mongoose.Types.ObjectId.isValid(requestId)) {
@@ -1366,6 +1438,10 @@ export const holdPartialReturnRequest = asyncHandler(async (req, res) => {
    acceptPartialReturnRequest (v2)
 ───────────────────────────────────────────────────────────────────── */
 export const acceptPartialReturnRequest = asyncHandler(async (req, res) => {
+    if (req.user?.role === "user") {
+        throw new ApiError(403, "Only admin/staff can accept partial return requests");
+    }
+
     const { requestId, phoneNo } = req.body;
 
     if (!requestId || !mongoose.Types.ObjectId.isValid(requestId)) {
@@ -1377,8 +1453,8 @@ export const acceptPartialReturnRequest = asyncHandler(async (req, res) => {
         throw new ApiError(404, "Partial return request not found");
     }
 
-    if (partialRequest.isResolved) {
-        throw new ApiError(400, "Partial return request is already resolved");
+    if (partialRequest.isResolved || !["Pending", "Hold"].includes(partialRequest.status)) {
+        throw new ApiError(400, "Partial return request is already resolved or cannot be accepted");
     }
 
     let order = await Order.findById(partialRequest.orderRef)
@@ -1398,14 +1474,35 @@ export const acceptPartialReturnRequest = asyncHandler(async (req, res) => {
         // Branch A: No Shiprocket Forward Order
         if (!order.shiprocketOrderId) {
             await session.withTransaction(async () => {
-                const returnOrderIdStr = `PR${order?.returnOrderRef?.length + 1
-                    }_${order.orderId}`;
-                const totalReturnAmount = partialRequest?.items?.reduce((acc, it) => acc + (Number(it?.price) * Number(it?.quantity)), 0);
+                const returnOrderIdStr = `PR${(order?.returnOrderRef?.length || 0) + 1}_${order.orderId}`;
+
+                // Original parent order net subtotal (after per-item discounts) for proportional global discount
+                const parentNetSubtotal = (order?.items || []).reduce((acc, it) => {
+                    const unitNet = Math.max(0, Number(it?.price || 0) - Number(it?.discount || 0));
+                    return acc + (unitNet * Number(it?.quantity || 0));
+                }, 0);
+
+                // Returned items net subtotal (after per-item discounts)
+                const returnSubtotal = parseFloat(
+                    (partialRequest?.items || []).reduce((acc, it) => {
+                        const unitNet = Math.max(0, Number(it?.price || 0) - Number(it?.discount || 0));
+                        return acc + (unitNet * Number(it?.quantity || 0));
+                    }, 0).toFixed(2)
+                );
+
+                // Value-based proration of global/coupon order discount
+                const parentOrderDiscount = Math.max(0, Number(order?.discount || 0));
+                const proratedOrderDiscount = parentNetSubtotal > 0 && parentOrderDiscount > 0
+                    ? parseFloat(((parentOrderDiscount * returnSubtotal) / parentNetSubtotal).toFixed(2))
+                    : 0;
+                const totalReturnAmount = parseFloat(Math.max(0, returnSubtotal - proratedOrderDiscount).toFixed(2));
 
                 newReturnOrder = new Order({
                     orderId: returnOrderIdStr,
                     type: ORDER_TYPES.PARTIAL_RETURN || "Partial Return",
                     status: "Returned",
+                    orderState: "Confirmed",
+                    paymentStatus: "Pending",
                     userId: order?.userId?._id || order?.userId,
                     items: partialRequest?.items,
                     name: order?.name,
@@ -1418,8 +1515,13 @@ export const acceptPartialReturnRequest = asyncHandler(async (req, res) => {
                     country: order?.country,
                     addressId: order?.addressId?._id || order?.addressId,
                     method: order?.method,
+                    gst: order?.gst || "",
+                    subtotal: returnSubtotal,
+                    discount: proratedOrderDiscount,
                     orderAmount: totalReturnAmount,
-                    subtotal: totalReturnAmount,
+                    amountPaid: 0,
+                    remainingAmount: totalReturnAmount,
+                    deliveredAt: new Date().toISOString(),
                     shippingStatus: "Returned",
                     partialReturnRequests: [requestId]
                 });
@@ -1449,26 +1551,30 @@ export const acceptPartialReturnRequest = asyncHandler(async (req, res) => {
 
                 partialRequest?.items?.forEach(reqIt => {
                     const parentIt = order?.items?.find((it, index) => {
-                        return (reqIt?._id ? it?._id?.toString() == reqIt?._id?.toString() : false) ||
-                            (reqIt?.index
-                                ? (it?.index == reqIt?.index || index == reqIt?.index) : false
-                            ) ||
-                            (reqIt?.productId ? (
-                                (
-                                    it?.productId?._id?.toString() == reqIt?.productId?.toString() ||
-                                    it?.productId?._id?.toString() == reqIt?.productId?._id?.toString() ||
-                                    it?.productId?.toString() == reqIt?.productId?.toString()
-                                    // ||
-                                    // it?.product_id == reqIt?.product_id
-                                ) &&
-                                it?.variantName == reqIt?.variantName) &&
-                                (it?.isScratchy?.toString() == reqIt?.isScratchy?.toString())
-                                : false
-                            );
+                        if (reqIt?.index !== undefined && reqIt?.index !== null && (it?.index === Number(reqIt.index) || index === Number(reqIt.index))) {
+                            return true;
+                        }
+                        if (reqIt?.productId) {
+                            const sameProduct =
+                                it?.productId?._id?.toString() === reqIt?.productId?.toString() ||
+                                it?.productId?._id?.toString() === reqIt?.productId?._id?.toString() ||
+                                it?.productId?.toString() === reqIt?.productId?.toString();
+                            return sameProduct &&
+                                it?.variantName === reqIt?.variantName &&
+                                Boolean(it?.isScratchy) === Boolean(reqIt?.isScratchy);
+                        }
+                        return false;
                     });
                     if (parentIt) {
-                        parentIt.isReturned = true;
-                        parentIt.returnStatus = "Returned";
+                        const prevReturned = Math.max(0, Math.floor(Number(parentIt.returnQuantity || 0)));
+                        const newCumulativeReturned = Math.min(
+                            Number(parentIt.quantity || 0),
+                            prevReturned + Math.max(0, Math.floor(Number(reqIt.quantity || 0)))
+                        );
+                        parentIt.returnQuantity = newCumulativeReturned;
+                        parentIt.isReturned = newCumulativeReturned >= Number(parentIt.quantity || 0);
+                        parentIt.returnStatus = parentIt.isReturned ? "Returned" : "Partially Returned";
+                        parentIt.partialReturnRequest = undefined;
                         parentIt.returnOrderRef = newReturnOrder._id;
                     }
                 });
@@ -1970,11 +2076,13 @@ export const reopenPartialReturnRequest = asyncHandler(async (req, res) => {
 
 export const getOrderInvoiceData = asyncHandler(async (req, res) => {
     const { id } = req.params;
+    const version = req.query.version === "original" ? "original" : "auto";
     const isObjectId = mongoose.Types.ObjectId.isValid(id);
     const query = isObjectId ? { _id: id } : { orderId: String(id) };
 
     const order = await Order.findOne(query)
         .populate("items.productId", "fullName name hsn gst")
+        .populate("returnOrderRef", "orderId status items orderAmount")
         .lean();
 
     if (!order) {
@@ -1985,16 +2093,25 @@ export const getOrderInvoiceData = asyncHandler(async (req, res) => {
         throw new ApiError(403, "Not authorized to access this invoice");
     }
 
-    // Compute accurate paid amount from Payment records (with fallback to order.amountPaid)
+    // Compute accurate paid & refunded amounts from Payment records (with fallback to order fields)
     const paidPayments = await Payment.find({
         orderRef: order._id,
         status: "Paid",
-    }).select("amount").lean();
+    }).select("amount refundAmount refundStatus").lean();
 
     const paidFromPayments = paidPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0);
     const paidAmount = paidFromPayments > 0 ? paidFromPayments : Number(order.amountPaid || 0);
+    const refundedFromPayments = paidPayments
+        .filter((p) => p.refundStatus !== "Failed")
+        .reduce((sum, p) => sum + Number(p.refundAmount || 0), 0);
+    const totalRefunded = refundedFromPayments > 0 ? refundedFromPayments : Number(order.refundAmount || 0);
 
-    const invoiceData = buildOrderInvoiceData(order, paidAmount);
+    const returnOrders = Array.isArray(order.returnOrderRef) ? order.returnOrderRef : [];
+    const invoiceData = buildOrderInvoiceData(order, paidAmount, {
+        version,
+        returnOrders,
+        refundedAmount: totalRefunded,
+    });
 
     return res.status(200).json(
         new ApiResponse(200, invoiceData, "Order invoice data fetched successfully")

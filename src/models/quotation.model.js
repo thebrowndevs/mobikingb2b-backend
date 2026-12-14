@@ -9,6 +9,10 @@ const quotationSchema = new mongoose.Schema(
             enum: ["Accepted", "Rejected", "New", "Cancelled", "Hold", "Booked"],
             default: "New"
         },
+        stockReserved: {
+            type: Boolean,
+            default: false
+        },
         reservedStockRestored: {
             type: Boolean,
             default: false

@@ -55,8 +55,58 @@ import {
 import { recalculateCartPrices } from "./cart.controller.js";
 
 /**
+ * Returns true only if this quotation currently holds reserved stock.
+ * - New quotations explicitly set `stockReserved: false`.
+ * - Legacy pre-migration documents without `stockReserved` fall back to `!reservedStockRestored`.
+ */
+export const isQuotationStockReserved = (quotation) => {
+    if (typeof quotation?.stockReserved === "boolean") {
+        return quotation.stockReserved;
+    }
+    return !quotation?.reservedStockRestored;
+};
+
+/**
+ * Read-only weighted purchase price estimate from a variant's purchaseSets (lowest price first).
+ * Does NOT mutate set.availableStock or variant stock.
+ */
+const estimatePurchasePriceFromSets = (variant, qty) => {
+    if (!variant || !Array.isArray(variant.purchaseSets) || variant.purchaseSets.length === 0 || qty <= 0) {
+        return { avgPurchasePrice: 0, selectedSetId: "" };
+    }
+    let remaining = qty;
+    let totalCost = 0;
+    let selectedSetId = "";
+
+    const sortedSets = variant.purchaseSets
+        .filter((set) => Number(set.availableStock || 0) > 0)
+        .sort((a, b) => Number(a.price || 0) - Number(b.price || 0));
+
+    for (const set of sortedSets) {
+        const take = Math.min(remaining, Number(set.availableStock || 0));
+        if (take <= 0) continue;
+        totalCost += take * Number(set.price || 0);
+        if (!selectedSetId) selectedSetId = String(set._id);
+        remaining -= take;
+        if (remaining === 0) break;
+    }
+
+    if (remaining > 0) {
+        const fallbackSet = variant.purchaseSets[0];
+        totalCost += remaining * Number(fallbackSet.price || 0);
+        if (!selectedSetId) selectedSetId = String(fallbackSet._id);
+    }
+
+    return {
+        avgPurchasePrice: qty > 0 ? totalCost / qty : 0,
+        selectedSetId
+    };
+};
+
+/**
  * Creates a new B2B Quotation from the user's cart.
- * Reserves stock virtually and logs virtual 'reserved' stock logs.
+ * Performs a read-only availability check without reserving or deducting stock;
+ * stock is deducted atomically only when the quotation is booked into an order.
  */
 export const createQuotation = asyncHandler(async (req, res) => {
     const session = await mongoose.startSession();
@@ -225,91 +275,41 @@ export const createQuotation = asyncHandler(async (req, res) => {
             },
             orderAmount: parseFloat((Math.max(0, cartSubtotal - (discount || 0)) + finalDeliveryCharge).toFixed(2)),
             status: "New",
+            stockReserved: false,
+            reservedStockRestored: true,
             isAppOrder: req.body.isAppOrder || false,
             type: req.body.type || "Regular",
             items: cart.items,
             gst: gst || ""
         });
 
-        // We run inside a transaction to ensure all stock is reserved atomically
+        // Validate availability (read-only) and save Quotation + clear cart atomically without reserving stock
         await session.withTransaction(async () => {
             // Save the Quotation (triggers QT_XXXXXX id generation)
             await newQuote.save({ session });
-
-            const stockEntries = [];
 
             for (const item of cart.items) {
                 const qty = Math.floor(Number(item.quantity));
                 if (qty <= 0) continue;
 
-                // 1. Atomically decrement availableStock on the Variant collection
-                const variant = await Variant.findOneAndUpdate(
-                    {
-                        _id: item.variantId,
-                        active: true,
-                        availableStock: { $gte: qty }
-                    },
-                    {
-                        $inc: { availableStock: -qty }
-                    },
-                    { new: true, session }
-                );
+                // Soft read-only availability check (no availableStock deduction, no Inventory.reservedStock)
+                const variant = await Variant.findOne({
+                    _id: item.variantId,
+                    active: true
+                }).session(session);
 
-                if (!variant) {
+                if (!variant || Number(variant.availableStock || 0) < qty) {
                     throw new ApiError(400, `Insufficient available stock for variant "${item.variantName}".`);
                 }
 
-                const previousAvailableStock = variant.availableStock + qty;
+                const { avgPurchasePrice, selectedSetId } = estimatePurchasePriceFromSets(variant, qty);
 
-                // FIFO allocation on purchaseSets availableStock
-                let remaining = qty;
-                const sortedSets = variant.purchaseSets
-                    .map((set, idx) => ({ set, idx }))
-                    .filter(item => item.set.availableStock > 0)
-                    .sort((a, b) => a.set.price - b.set.price);
-
-                let selectedSetId = "";
-                let totalCost = 0;
-                const allocatedSets = [];
-
-                for (const itemObj of sortedSets) {
-                    const set = variant.purchaseSets[itemObj.idx];
-                    const take = Math.min(remaining, set.availableStock);
-                    set.availableStock -= take;
-                    totalCost += take * set.price;
-                    allocatedSets.push({
-                        purchaseSetId: String(set._id),
-                        quantity: take,
-                        price: set.price
-                    });
-                    remaining -= take;
-
-                    if (!selectedSetId && take > 0) {
-                        selectedSetId = String(set._id);
-                    }
-
-                    if (remaining === 0) break;
-                }
-
-                if (remaining > 0 && variant.purchaseSets.length > 0) {
-                    variant.purchaseSets[0].availableStock = Math.max(0, variant.purchaseSets[0].availableStock - remaining);
-                    allocatedSets.push({
-                        purchaseSetId: String(variant.purchaseSets[0]._id),
-                        quantity: remaining,
-                        price: variant.purchaseSets[0].price
-                    });
-                    selectedSetId = String(variant.purchaseSets[0]._id);
-                    totalCost += remaining * variant.purchaseSets[0].price;
-                }
-
-                const avgPurchasePrice = qty > 0 ? (totalCost / qty) : 0;
-
-                // Sync the finalized purchase price and set ID on the Quotation items
+                // Sync variant metadata & estimated purchase price on the Quotation item (no batch deduction)
                 const quoteItem = newQuote.items.find(i => String(i.productId) === String(item.productId._id) && i.variantName === item.variantName);
                 if (quoteItem) {
                     quoteItem.purchasePrice = avgPurchasePrice;
                     quoteItem.purchaseSetId = selectedSetId;
-                    quoteItem.purchaseSets = allocatedSets;
+                    quoteItem.purchaseSets = [];
                     quoteItem.variantId = variant._id;
                     quoteItem.sku = String(variant._id);
                     if (item.dimensions) {
@@ -318,55 +318,6 @@ export const createQuotation = asyncHandler(async (req, res) => {
                         quoteItem.totalVolumetricWeight = item.totalVolumetricWeight;
                     }
                 }
-
-                await variant.save({ session });
-
-                // Update parent product availableStock
-                const parentProduct = await Product.findByIdAndUpdate(
-                    item.productId._id,
-                    { $inc: { availableStock: -qty } },
-                    { new: true, session }
-                );
-                const currentTotalProductStock = parentProduct ? (parentProduct.totalProductStock || parentProduct.totalStock || 0) : 0;
-                const productId = item.productId._id;
-
-                // 2. Update Inventory (Reserved Stock)
-                const inventory = await Inventory.findOne({ product: productId }).session(session);
-                if (inventory) {
-                    if (inventory.reservedStock + qty > inventory.physicalStock) {
-                        throw new ApiError(400, `Cannot reserve ${qty} units; it exceeds available physical stock for product ${productId}.`);
-                    }
-                    inventory.reservedStock += qty;
-                    await inventory.save({ session });
-                } else {
-                    await Inventory.create([
-                        {
-                            product: productId,
-                            physicalStock: currentTotalProductStock,
-                            reservedStock: qty,
-                            version: 0
-                        }
-                    ], { session });
-                }
-
-                // 3. Queue Stock Log (Virtual Category - reserved)
-                stockEntries.push({
-                    quotationId: newQuote.quotationId,
-                    quotationRef: newQuote._id,
-                    type: STOCK_TYPES.RESERVED,
-                    category: "virtual",
-                    variantId: variant._id,
-                    variantName: variant.name,
-                    purchasePrice: avgPurchasePrice,
-                    sellingPrice: Number(item.price || 0) - Number(item.discount || 0),
-                    quantity: qty,
-                    previousStock: previousAvailableStock,
-                    updatedStock: variant.availableStock,
-                    previousPhysicalStock: variant.totalStock,
-                    updatedPhysicalStock: variant.totalStock,
-                    totalProductStock: currentTotalProductStock,
-                    productId: item.productId._id
-                });
             }
 
             await logActivity({
@@ -377,18 +328,7 @@ export const createQuotation = asyncHandler(async (req, res) => {
                 session
             });
 
-            // Write Stock logs and link IDs
-            if (stockEntries.length > 0) {
-                const insertedLogs = await Stock.insertMany(stockEntries, { session });
-                for (const item of newQuote.items) {
-                    const matchedLogs = insertedLogs.filter(
-                        log => log.variantId && item.variantId && String(log.variantId) === String(item.variantId)
-                    );
-                    item.stockIds = matchedLogs.map(log => log._id);
-                }
-            }
-
-            // Save Quotation item updates (including stockIds)
+            // Save Quotation item updates
             await newQuote.save({ session });
 
             // Clear Cart
@@ -465,8 +405,8 @@ export const updateQuotationStatus = asyncHandler(async (req, res) => {
 
             const stockEntries = [];
 
-            // If moving to Cancelled / Rejected / Hold -> release reservation and restore variant availableStock
-            if ((status === "Cancelled" || status === "Rejected" || status === "Hold") && !quotation.reservedStockRestored) {
+            // If moving to Cancelled / Rejected / Hold -> release reservation ONLY for legacy reserved quotations
+            if ((status === "Cancelled" || status === "Rejected" || status === "Hold") && isQuotationStockReserved(quotation)) {
                 for (const item of quotation.items) {
                     const qty = Math.floor(Number(item.quantity));
                     if (qty <= 0) continue;
@@ -534,78 +474,11 @@ export const updateQuotationStatus = asyncHandler(async (req, res) => {
                         });
                     }
                 }
+                quotation.stockReserved = false;
                 quotation.reservedStockRestored = true;
                 await quotation.save({ session });
             }
-            // If moving BACK to Accepted / New from a previously restored state -> re-reserve variant availableStock
-            else if ((status === "Accepted" || status === "New") && quotation.reservedStockRestored) {
-                for (const item of quotation.items) {
-                    const qty = Math.floor(Number(item.quantity));
-                    if (qty <= 0) continue;
-
-                    const variant = await Variant.findById(item.variantId).session(session);
-
-                    if (!variant || variant.availableStock < qty) {
-                        throw new ApiError(400, `Insufficient available stock to re-reserve variant "${item.variantName}".`);
-                    }
-
-                    const previousAvailable = variant.availableStock;
-                    variant.availableStock -= qty;
-
-                    // Deduct availableStock from specific purchaseSets
-                    if (item.purchaseSets && item.purchaseSets.length > 0) {
-                        for (const alloc of item.purchaseSets) {
-                            const set = variant.purchaseSets.id(alloc.purchaseSetId);
-                            if (set) {
-                                set.availableStock = Math.max(0, set.availableStock - alloc.quantity);
-                            }
-                        }
-                    } else if (item.purchaseSetId) {
-                        const set = variant.purchaseSets.id(item.purchaseSetId);
-                        if (set) {
-                            set.availableStock = Math.max(0, set.availableStock - qty);
-                        } else if (variant.purchaseSets.length > 0) {
-                            variant.purchaseSets[0].availableStock = Math.max(0, variant.purchaseSets[0].availableStock - qty);
-                        }
-                    } else if (variant.purchaseSets.length > 0) {
-                        variant.purchaseSets[0].availableStock = Math.max(0, variant.purchaseSets[0].availableStock - qty);
-                    }
-
-                    await variant.save({ session });
-                    await syncProductStock(item.productId, session);
-
-                    const parentProduct = await Product.findById(item.productId).session(session);
-                    const currentTotalProductStock = parentProduct ? (parentProduct.totalProductStock || parentProduct.totalStock || 0) : 0;
-
-                    // Increase Inventory reservedStock
-                    const inventory = await Inventory.findOne({ product: item.productId }).session(session);
-                    if (inventory) {
-                        inventory.reservedStock += qty;
-                        await inventory.save({ session });
-                    }
-
-                    // Queue Stock Log (Virtual - reserved)
-                    stockEntries.push({
-                        quotationId: quotation.quotationId,
-                        quotationRef: quotation._id,
-                        type: STOCK_TYPES.RESERVED,
-                        category: "virtual",
-                        variantId: variant._id,
-                        variantName: variant.name,
-                        purchasePrice: item.purchasePrice || 0,
-                        sellingPrice: Math.max(0, Number(item.price || 0) - (qty > 0 ? (Number(item.discount || 0) / qty) : 0)),
-                        quantity: qty,
-                        previousStock: previousAvailable,
-                        updatedStock: variant.availableStock,
-                        previousPhysicalStock: variant.totalStock,
-                        updatedPhysicalStock: variant.totalStock,
-                        totalProductStock: currentTotalProductStock,
-                        productId: item.productId
-                    });
-                }
-                quotation.reservedStockRestored = false;
-                await quotation.save({ session });
-            }
+            // Note: Moving back to Accepted / New does NOT re-reserve stock (Option 1 — stock is deducted only on bookQuotation).
 
             if (stockEntries.length > 0) {
                 await Stock.insertMany(stockEntries, { session });
@@ -795,23 +668,36 @@ export const bookQuotation = asyncHandler(async (req, res) => {
             );
 
             const stockEntries = [];
+            const wasStockReserved = isQuotationStockReserved(quotation);
 
-            // Perform inventory physical deductions & log physical 'purchase' logs
+            // Perform atomic stock check & physical deductions, and log physical 'purchase' entries
             for (const item of quotation.items) {
                 const qty = Math.floor(Number(item.quantity));
                 if (qty <= 0) continue;
 
-                // 1. Atomically decrement variant stock levels first and increment variant orderCount
+                // 1. Atomically decrement variant stock levels and increment variant orderCount
+                const variantQuery = item.variantId
+                    ? { _id: item.variantId }
+                    : { productId: item.productId, name: item.variantName, active: true };
+
                 const updateInc = { totalStock: -qty, orderCount: 1 };
-                if (quotation.reservedStockRestored) {
+                if (!wasStockReserved) {
+                    variantQuery.availableStock = { $gte: qty };
                     updateInc.availableStock = -qty;
                 }
 
                 const variant = await Variant.findOneAndUpdate(
-                    { _id: item.variantId },
+                    variantQuery,
                     { $inc: updateInc },
                     { new: true, session }
                 );
+
+                if (!variant) {
+                    throw new ApiError(
+                        400,
+                        `Insufficient available stock for "${item.variantName}". Another order may have consumed the stock. Please adjust quantity before booking.`
+                    );
+                }
 
                 // Append order ID to product and increment product level orderCount
                 await Product.findByIdAndUpdate(
@@ -823,11 +709,57 @@ export const bookQuotation = asyncHandler(async (req, res) => {
                     { session }
                 );
 
-                if (variant) {
-                    const previousAvailable = variant.availableStock + (quotation.reservedStockRestored ? qty : 0);
-                    const previousPhysical = variant.totalStock + qty;
+                const previousAvailable = variant.availableStock + (!wasStockReserved ? qty : 0);
+                const previousPhysical = variant.totalStock + qty;
 
-                    // Normalize and check item.purchaseSets for B2B array-based batches
+                if (!wasStockReserved) {
+                    // Fresh FIFO allocation at booking time (deducts both availableStock and remainingStock)
+                    let remaining = qty;
+                    let totalCost = 0;
+                    let selectedSetId = "";
+                    const allocatedSets = [];
+
+                    const sortedSets = variant.purchaseSets
+                        .map((set, idx) => ({ set, idx }))
+                        .filter(obj => Number(obj.set.availableStock || 0) > 0)
+                        .sort((a, b) => Number(a.set.price || 0) - Number(b.set.price || 0));
+
+                    for (const obj of sortedSets) {
+                        const set = variant.purchaseSets[obj.idx];
+                        const take = Math.min(remaining, Number(set.availableStock || 0));
+                        if (take <= 0) continue;
+                        set.availableStock = Math.max(0, set.availableStock - take);
+                        set.remainingStock = Math.max(0, set.remainingStock - take);
+                        totalCost += take * Number(set.price || 0);
+                        allocatedSets.push({
+                            purchaseSetId: String(set._id),
+                            quantity: take,
+                            price: set.price
+                        });
+                        if (!selectedSetId) selectedSetId = String(set._id);
+                        remaining -= take;
+                        if (remaining === 0) break;
+                    }
+
+                    if (remaining > 0 && variant.purchaseSets.length > 0) {
+                        const fallbackSet = variant.purchaseSets[0];
+                        fallbackSet.availableStock = Math.max(0, fallbackSet.availableStock - remaining);
+                        fallbackSet.remainingStock = Math.max(0, fallbackSet.remainingStock - remaining);
+                        totalCost += remaining * Number(fallbackSet.price || 0);
+                        allocatedSets.push({
+                            purchaseSetId: String(fallbackSet._id),
+                            quantity: remaining,
+                            price: fallbackSet.price
+                        });
+                        if (!selectedSetId) selectedSetId = String(fallbackSet._id);
+                    }
+
+                    item.purchasePrice = qty > 0 ? (totalCost / qty) : Number(item.purchasePrice || 0);
+                    item.purchaseSetId = selectedSetId;
+                    item.purchaseSets = allocatedSets;
+                    item.variantId = variant._id;
+                } else {
+                    // Legacy reserved quotation path: availableStock & purchaseSets.availableStock were already deducted on creation
                     if (!item.purchaseSets || item.purchaseSets.length === 0) {
                         const fallbackSetId = item.purchaseSetId || (variant.purchaseSets[0] ? String(variant.purchaseSets[0]._id) : "");
                         item.purchaseSets = [{
@@ -838,71 +770,69 @@ export const bookQuotation = asyncHandler(async (req, res) => {
                         item.purchaseSetId = fallbackSetId;
                     }
 
-                    // Deduct remainingStock and availableStock from variant purchaseSets
                     for (const alloc of item.purchaseSets) {
                         if (alloc.purchaseSetId) {
                             const set = variant.purchaseSets.id(alloc.purchaseSetId);
                             if (set) {
                                 set.remainingStock = Math.max(0, set.remainingStock - alloc.quantity);
-                                if (quotation.reservedStockRestored) {
-                                    set.availableStock = Math.max(0, set.availableStock - alloc.quantity);
-                                }
                             }
                         } else if (variant.purchaseSets.length > 0) {
                             variant.purchaseSets[0].remainingStock = Math.max(0, variant.purchaseSets[0].remainingStock - alloc.quantity);
-                            if (quotation.reservedStockRestored) {
-                                variant.purchaseSets[0].availableStock = Math.max(0, variant.purchaseSets[0].availableStock - alloc.quantity);
-                            }
                         }
                     }
-
-                    await variant.save({ session });
-
-                    // Sync the finalized purchase details on the Order items
-                    const orderItem = newOrder.items.find(i => String(i.productId) === String(item.productId) && i.variantName === item.variantName);
-                    if (orderItem) {
-                        orderItem.purchasePrice = item.purchasePrice;
-                        orderItem.purchaseSetId = item.purchaseSetId;
-                        orderItem.purchaseSets = item.purchaseSets;
-                        orderItem.appliedSlab = item.appliedSlab;
-                    }
-
-                    // Deduct reserved stock from Inventory BEFORE syncProductStock validation
-                    const inventory = await Inventory.findOne({ product: item.productId }).session(session);
-                    if (inventory && !quotation.reservedStockRestored) {
-                        inventory.reservedStock = Math.max(0, inventory.reservedStock - qty);
-                        await inventory.save({ session });
-                    }
-
-                    // Sync parent product and inventory stock levels
-                    await syncProductStock(item.productId, session);
-
-                    // Fetch parent product to get updated totalProductStock for logging
-                    const parentProduct = await Product.findById(item.productId).session(session);
-                    const currentTotalProductStock = parentProduct ? (parentProduct.totalProductStock || parentProduct.totalStock || 0) : 0;
-
-                    // 3. Queue Physical 'purchase' Stock Log
-                    stockEntries.push({
-                        orderId: numericPart,
-                        orderRef: newOrder._id,
-                        quotationId: quotation.quotationId,
-                        quotationRef: quotation._id,
-                        type: STOCK_TYPES.PURCHASE,
-                        category: "physical",
-                        variantId: variant._id,
-                        variantName: variant.name,
-                        purchasePrice: item.purchasePrice || 0,
-                        sellingPrice: Number(item.price || 0) - Number(item.discount || 0),
-                        quantity: qty,
-                        previousStock: previousAvailable,
-                        updatedStock: variant.availableStock,
-                        previousPhysicalStock: previousPhysical,
-                        updatedPhysicalStock: variant.totalStock,
-                        totalProductStock: currentTotalProductStock,
-                        productId: item.productId
-                    });
                 }
+
+                await variant.save({ session });
+
+                // Sync the finalized purchase details on the Order items
+                const orderItem = newOrder.items.find(i => String(i.productId) === String(item.productId) && i.variantName === item.variantName);
+                if (orderItem) {
+                    orderItem.purchasePrice = item.purchasePrice;
+                    orderItem.purchaseSetId = item.purchaseSetId;
+                    orderItem.purchaseSets = item.purchaseSets;
+                    orderItem.appliedSlab = item.appliedSlab;
+                    orderItem.variantId = variant._id;
+                }
+
+                // Deduct reserved stock from Inventory ONLY for legacy reserved quotations
+                const inventory = await Inventory.findOne({ product: item.productId }).session(session);
+                if (inventory && wasStockReserved) {
+                    inventory.reservedStock = Math.max(0, inventory.reservedStock - qty);
+                    await inventory.save({ session });
+                }
+
+                // Sync parent product and inventory stock levels
+                await syncProductStock(item.productId, session);
+
+                // Fetch parent product to get updated totalProductStock for logging
+                const parentProduct = await Product.findById(item.productId).session(session);
+                const currentTotalProductStock = parentProduct ? (parentProduct.totalProductStock || parentProduct.totalStock || 0) : 0;
+
+                // 3. Queue Physical 'purchase' Stock Log
+                stockEntries.push({
+                    orderId: numericPart,
+                    orderRef: newOrder._id,
+                    quotationId: quotation.quotationId,
+                    quotationRef: quotation._id,
+                    type: STOCK_TYPES.PURCHASE,
+                    category: "physical",
+                    variantId: variant._id,
+                    variantName: variant.name,
+                    purchasePrice: item.purchasePrice || 0,
+                    sellingPrice: Number(item.price || 0) - Number(item.discount || 0),
+                    quantity: qty,
+                    previousStock: previousAvailable,
+                    updatedStock: variant.availableStock,
+                    previousPhysicalStock: previousPhysical,
+                    updatedPhysicalStock: variant.totalStock,
+                    totalProductStock: currentTotalProductStock,
+                    productId: item.productId
+                });
             }
+
+            // Mark quotation as no longer holding reserved stock
+            quotation.stockReserved = false;
+            quotation.reservedStockRestored = true;
 
             // Write Stock logs and link IDs
             if (stockEntries.length > 0) {
@@ -1109,7 +1039,7 @@ export const updateQuotation = asyncHandler(async (req, res) => {
                 throw new ApiError(400, "Cannot edit a booked quotation.");
             }
             // Step 1: If items are being replaced and stock is currently reserved, restore the old reservation first
-            if (items && Array.isArray(items) && !quotation.reservedStockRestored) {
+            if (items && Array.isArray(items) && isQuotationStockReserved(quotation)) {
                 for (const item of quotation.items) {
                     const qty = Math.floor(Number(item.quantity));
                     if (qty <= 0) continue;
@@ -1197,7 +1127,7 @@ export const updateQuotation = asyncHandler(async (req, res) => {
 
                     // Locate the Variant
                     let variant;
-                    if (!quotation.reservedStockRestored) {
+                    if (isQuotationStockReserved(quotation)) {
                         variant = await Variant.findOneAndUpdate(
                             {
                                 productId,
@@ -1225,7 +1155,7 @@ export const updateQuotation = asyncHandler(async (req, res) => {
                     let avgPurchasePrice = 0;
                     let allocatedSets = [];
 
-                    if (!quotation.reservedStockRestored) {
+                    if (isQuotationStockReserved(quotation)) {
                         const previousAvailable = variant.availableStock + qty;
 
                         // FIFO allocation on purchaseSets availableStock
@@ -1416,7 +1346,7 @@ export const addItemQuantityInQuotation = asyncHandler(async (req, res) => {
             if (!product) throw new ApiError(404, "Product not found.");
 
             let variant;
-            if (!quotation.reservedStockRestored) {
+            if (isQuotationStockReserved(quotation)) {
                 const query = variantId ? { _id: variantId } : { productId, name: variantName, active: true };
                 query.availableStock = { $gte: quantity };
 
@@ -1451,7 +1381,7 @@ export const addItemQuantityInQuotation = asyncHandler(async (req, res) => {
             let newLog;
 
             // Handle stock reservations if not restored/released
-            if (!quotation.reservedStockRestored) {
+            if (isQuotationStockReserved(quotation)) {
                 const previousAvailable = variant.availableStock + quantity;
 
                 // FIFO allocation
@@ -1684,7 +1614,7 @@ export const removeItemQuantityInQuotation = asyncHandler(async (req, res) => {
             const product = await Product.findById(productId).session(session);
 
             // Restore stock reservation if not restored/released
-            if (!quotation.reservedStockRestored && variant) {
+            if (isQuotationStockReserved(quotation) && variant) {
                 const variantUpdated = await Variant.findOneAndUpdate(
                     { _id: variant._id },
                     { $inc: { availableStock: quantity } },
@@ -2201,114 +2131,132 @@ export const updateQuotationItems =
                          * ============================================
                          */
                         if (diff > 0) {
-                            const {
-                                variant:
-                                variantResult,
-                                previousAvailableStock,
-                                updatedAvailableStock
-                            } =
-                                await reserveVariantStock(
+                            if (isQuotationStockReserved(quotation)) {
+                                const {
+                                    variant:
+                                    variantResult,
+                                    previousAvailableStock,
+                                    updatedAvailableStock
+                                } =
+                                    await reserveVariantStock(
+                                        {
+                                            variantId,
+                                            productId,
+                                            variantName,
+                                            quantity:
+                                                diff,
+                                            session
+                                        }
+                                    );
+
+                                await reserveInventoryStock(
                                     {
-                                        variantId,
                                         productId,
-                                        variantName,
                                         quantity:
                                             diff,
                                         session
                                     }
                                 );
 
-                            await reserveInventoryStock(
-                                {
-                                    productId,
-                                    quantity:
-                                        diff,
-                                    session
-                                }
-                            );
+                                const allocation =
+                                    allocatePurchaseSets(
+                                        {
+                                            variant:
+                                                variantResult,
+                                            allocatedSets,
+                                            quantity:
+                                                diff,
+                                            selectedSetId
+                                        }
+                                    );
 
-                            const allocation =
-                                allocatePurchaseSets(
+                                allocatedSets =
+                                    allocation.allocatedSets;
+
+                                selectedSetId =
+                                    allocation.selectedSetId;
+
+                                const incrementalPurchasePrice =
+                                    diff > 0
+                                        ? allocation.totalCost /
+                                        diff
+                                        : 0;
+
+                                avgPurchasePrice =
+                                    calculateWeightedPurchasePrice(
+                                        {
+                                            oldPurchasePrice:
+                                                Number(
+                                                    oldInfo.purchasePrice ||
+                                                    0
+                                                ),
+                                            oldQuantity,
+                                            newPurchasePrice:
+                                                incrementalPurchasePrice,
+                                            newQuantity:
+                                                diff
+                                        }
+                                    );
+
+                                await savePurchaseSets(
                                     {
-                                        variant:
-                                            variantResult,
-                                        allocatedSets,
-                                        quantity:
-                                            diff,
-                                        selectedSetId
+                                        variantId:
+                                            variantResult._id,
+                                        purchaseSets:
+                                            variantResult.purchaseSets,
+                                        session
                                     }
                                 );
 
-                            allocatedSets =
-                                allocation.allocatedSets;
-
-                            selectedSetId =
-                                allocation.selectedSetId;
-
-                            const incrementalPurchasePrice =
-                                diff > 0
-                                    ? allocation.totalCost /
-                                    diff
-                                    : 0;
-
-                            avgPurchasePrice =
-                                calculateWeightedPurchasePrice(
-                                    {
-                                        oldPurchasePrice:
-                                            Number(
-                                                oldInfo.purchasePrice ||
-                                                0
-                                            ),
-                                        oldQuantity,
-                                        newPurchasePrice:
-                                            incrementalPurchasePrice,
-                                        newQuantity:
-                                            diff
-                                    }
+                                affectedProductIds.add(
+                                    String(
+                                        productId
+                                    )
                                 );
 
-                            await savePurchaseSets(
-                                {
-                                    variantId:
-                                        variantResult._id,
-                                    purchaseSets:
-                                        variantResult.purchaseSets,
-                                    session
+                                pendingStockLogs.push(
+                                    buildPendingStockLog(
+                                        {
+                                            quotation,
+                                            variant:
+                                                variantResult,
+                                            productId,
+                                            type:
+                                                "add-item",
+                                            quantity:
+                                                diff,
+                                            purchasePrice:
+                                                incrementalPurchasePrice,
+                                            previousStock:
+                                                previousAvailableStock,
+                                            updatedStock:
+                                                updatedAvailableStock,
+                                            price:
+                                                finalPrice,
+                                            discount:
+                                                finalDiscount,
+                                            itemQuantity:
+                                                qty
+                                        }
+                                    )
+                                );
+                            } else {
+                                // Non-reserved quotation: read-only soft availability check & price estimate
+                                const variantLookupQuery = variantId
+                                    ? { _id: variantId, active: true }
+                                    : { productId, name: variantName, active: true };
+                                const variantResult = await Variant.findOne(variantLookupQuery).session(session);
+                                if (!variantResult || Number(variantResult.availableStock || 0) < qty) {
+                                    throw new ApiError(
+                                        400,
+                                        `Insufficient available stock for variant "${variantName}".`
+                                    );
                                 }
-                            );
-
-                            affectedProductIds.add(
-                                String(
-                                    productId
-                                )
-                            );
-
-                            pendingStockLogs.push(
-                                buildPendingStockLog(
-                                    {
-                                        quotation,
-                                        variant:
-                                            variantResult,
-                                        productId,
-                                        type:
-                                            "add-item",
-                                        quantity:
-                                            diff,
-                                        purchasePrice:
-                                            incrementalPurchasePrice,
-                                        previousStock:
-                                            previousAvailableStock,
-                                        updatedStock:
-                                            updatedAvailableStock,
-                                        price:
-                                            finalPrice,
-                                        discount:
-                                            finalDiscount,
-                                        itemQuantity:
-                                            qty
-                                    }
-                                )
-                            );
+                                const est = estimatePurchasePriceFromSets(variantResult, qty);
+                                avgPurchasePrice = est.avgPurchasePrice;
+                                selectedSetId = est.selectedSetId;
+                                allocatedSets = [];
+                            }
                         }
 
                         /*
@@ -2317,104 +2265,109 @@ export const updateQuotationItems =
                          * ============================================
                          */
                         else if (diff < 0) {
-                            const restoreQty =
-                                Math.abs(
-                                    diff
-                                );
+                            if (isQuotationStockReserved(quotation)) {
+                                const restoreQty =
+                                    Math.abs(
+                                        diff
+                                    );
 
-                            const {
-                                variant:
-                                variantResult,
-                                previousAvailableStock,
-                                updatedAvailableStock
-                            } =
-                                await releaseVariantStock(
+                                const {
+                                    variant:
+                                    variantResult,
+                                    previousAvailableStock,
+                                    updatedAvailableStock
+                                } =
+                                    await releaseVariantStock(
+                                        {
+                                            variantId,
+                                            productId,
+                                            variantName,
+                                            quantity:
+                                                restoreQty,
+                                            session
+                                        }
+                                    );
+
+                                await releaseInventoryStock(
                                     {
-                                        variantId,
                                         productId,
-                                        variantName,
                                         quantity:
                                             restoreQty,
                                         session
                                     }
                                 );
 
-                            await releaseInventoryStock(
-                                {
-                                    productId,
-                                    quantity:
-                                        restoreQty,
-                                    session
-                                }
-                            );
+                                const restoration =
+                                    restorePurchaseSets(
+                                        {
+                                            variant:
+                                                variantResult,
+                                            allocatedSets,
+                                            quantity:
+                                                restoreQty
+                                        }
+                                    );
 
-                            const restoration =
-                                restorePurchaseSets(
+                                allocatedSets =
+                                    restoration.allocatedSets;
+
+                                selectedSetId =
+                                    restoration.selectedSetId;
+
+                                // Price of units REMAINING in quotation (for item update)
+                                avgPurchasePrice =
+                                    restoration.purchasePrice;
+
+                                // Price of units REMOVED (for stock log P&L)
+                                const stockLogPurchasePrice =
+                                    restoration.restoredPurchasePrice;
+
+                                await savePurchaseSets(
                                     {
-                                        variant:
-                                            variantResult,
-                                        allocatedSets,
-                                        quantity:
-                                            restoreQty
+                                        variantId:
+                                            variantResult._id,
+                                        purchaseSets:
+                                            variantResult.purchaseSets,
+                                        session
                                     }
                                 );
 
-                            allocatedSets =
-                                restoration.allocatedSets;
+                                affectedProductIds.add(
+                                    String(
+                                        productId
+                                    )
+                                );
 
-                            selectedSetId =
-                                restoration.selectedSetId;
-
-                            // Price of units REMAINING in quotation (for item update)
-                            avgPurchasePrice =
-                                restoration.purchasePrice;
-
-                            // Price of units REMOVED (for stock log P&L)
-                            const stockLogPurchasePrice =
-                                restoration.restoredPurchasePrice;
-
-                            await savePurchaseSets(
-                                {
-                                    variantId:
-                                        variantResult._id,
-                                    purchaseSets:
-                                        variantResult.purchaseSets,
-                                    session
-                                }
-                            );
-
-                            affectedProductIds.add(
-                                String(
-                                    productId
-                                )
-                            );
-
-                            pendingStockLogs.push(
-                                buildPendingStockLog(
-                                    {
-                                        quotation,
-                                        variant:
-                                            variantResult,
-                                        productId,
-                                        type:
-                                            "remove-item",
-                                        quantity:
-                                            restoreQty,
-                                        purchasePrice:
-                                            stockLogPurchasePrice,
-                                        previousStock:
-                                            previousAvailableStock,
-                                        updatedStock:
-                                            updatedAvailableStock,
-                                        price:
-                                            finalPrice,
-                                        discount:
-                                            finalDiscount,
-                                        itemQuantity:
-                                            qty
-                                    }
-                                )
-                            );
+                                pendingStockLogs.push(
+                                    buildPendingStockLog(
+                                        {
+                                            quotation,
+                                            variant:
+                                                variantResult,
+                                            productId,
+                                            type:
+                                                "remove-item",
+                                            quantity:
+                                                restoreQty,
+                                            purchasePrice:
+                                                stockLogPurchasePrice,
+                                            previousStock:
+                                                previousAvailableStock,
+                                            updatedStock:
+                                                updatedAvailableStock,
+                                            price:
+                                                finalPrice,
+                                            discount:
+                                                finalDiscount,
+                                            itemQuantity:
+                                                qty
+                                        }
+                                    )
+                                );
+                            } else {
+                                // Non-reserved quotation: no stock to release
+                                allocatedSets = [];
+                            }
                         }
 
                         /*
@@ -2469,6 +2422,9 @@ export const updateQuotationItems =
                             oldInfo
                         ] of oldItemsMap.entries()
                     ) {
+                        if (!isQuotationStockReserved(quotation)) {
+                            continue;
+                        }
                         const oldQty =
                             Number(
                                 oldInfo.quantity ||

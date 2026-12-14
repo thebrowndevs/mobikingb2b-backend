@@ -184,6 +184,8 @@ const createPosOrder = asyncHandler(async (req, res) => {
             method,
             paymentMode,
             status: "New",
+            stockReserved: false,
+            reservedStockRestored: true,
             type: "Pos",
             items,
             gst: gst || ""
@@ -194,135 +196,53 @@ const createPosOrder = asyncHandler(async (req, res) => {
             // Save the Quotation (triggers QT_XXXXXX id generation)
             await newQuote.save({ session });
 
-            const stockEntries = [];
-
             for (const item of newQuote.items) {
                 const qty = Math.floor(Number(item.quantity));
                 if (qty <= 0) continue;
-                // 1. Atomically find and decrement availableStock on the Variant collection
-                const variant = await Variant.findOneAndUpdate(
-                    {
-                        productId: item.productId,
-                        name: item.variantName,
-                        active: true,
-                        availableStock: { $gte: qty }
-                    },
-                    {
-                        $inc: { availableStock: -qty }
-                    },
-                    { new: true, session }
-                );
 
-                if (!variant) {
+                // Soft read-only availability check (no availableStock deduction, no Inventory.reservedStock)
+                const variant = await Variant.findOne({
+                    productId: item.productId,
+                    name: item.variantName,
+                    active: true
+                }).session(session);
+
+                if (!variant || Number(variant.availableStock || 0) < qty) {
                     throw new ApiError(400, `Insufficient available stock for variant "${item.variantName}".`);
                 }
 
-                // FIFO allocation on purchaseSets availableStock
+                // Read-only weighted purchase price estimate (does NOT mutate purchaseSets)
                 let remaining = qty;
-                const sortedSets = variant.purchaseSets
-                    .map((set, idx) => ({ set, idx }))
-                    .filter(itemObj => itemObj.set.availableStock > 0)
-                    .sort((a, b) => a.set.price - b.set.price);
-
-                let selectedSetId = "";
                 let totalCost = 0;
-                const allocatedSets = [];
+                let selectedSetId = "";
+                const sortedSets = (variant.purchaseSets || [])
+                    .filter(set => Number(set.availableStock || 0) > 0)
+                    .sort((a, b) => Number(a.price || 0) - Number(b.price || 0));
 
-                for (const itemObj of sortedSets) {
-                    const set = variant.purchaseSets[itemObj.idx];
-                    const take = Math.min(remaining, set.availableStock);
-                    set.availableStock -= take;
-                    totalCost += take * set.price;
-                    allocatedSets.push({
-                        purchaseSetId: String(set._id),
-                        quantity: take,
-                        price: set.price
-                    });
+                for (const set of sortedSets) {
+                    const take = Math.min(remaining, Number(set.availableStock || 0));
+                    if (take <= 0) continue;
+                    totalCost += take * Number(set.price || 0);
+                    if (!selectedSetId) selectedSetId = String(set._id);
                     remaining -= take;
-
-                    if (!selectedSetId && take > 0) {
-                        selectedSetId = String(set._id);
-                    }
-
                     if (remaining === 0) break;
                 }
 
                 if (remaining > 0 && variant.purchaseSets.length > 0) {
-                    variant.purchaseSets[0].availableStock = Math.max(0, variant.purchaseSets[0].availableStock - remaining);
-                    allocatedSets.push({
-                        purchaseSetId: String(variant.purchaseSets[0]._id),
-                        quantity: remaining,
-                        price: variant.purchaseSets[0].price
-                    });
-                    selectedSetId = String(variant.purchaseSets[0]._id);
-                    totalCost += remaining * variant.purchaseSets[0].price;
+                    totalCost += remaining * Number(variant.purchaseSets[0].price || 0);
+                    if (!selectedSetId) selectedSetId = String(variant.purchaseSets[0]._id);
                 }
-
-                await variant.save({ session });
 
                 const avgPurchasePrice = qty > 0 ? (totalCost / qty) : 0;
 
-                // 2. Atomically find and decrement availableStock on parent Product
-                const parentProduct = await Product.findOneAndUpdate(
-                    { _id: item.productId, availableStock: { $gte: qty } },
-                    { $inc: { availableStock: -qty } },
-                    { new: true, session }
-                );
-
-                if (!parentProduct) {
-                    throw new ApiError(400, `Insufficient available stock for parent product.`);
-                }
-
-                const currentTotalProductStock = parentProduct.totalProductStock || parentProduct.totalStock || 0;
-
-                // 3. Atomically update/upsert Inventory (Reserved Stock)
-                const inventory = await Inventory.findOneAndUpdate(
-                    { product: item.productId },
-                    { $inc: { reservedStock: qty } },
-                    { new: true, upsert: true, setDefaultsOnInsert: true, session }
-                );
-
-                // Sync variant ids & avg purchase price on Quotation items
+                // Sync variant ids & estimated avg purchase price on Quotation items (no batch reservation)
                 const quoteItem = newQuote.items.find(i => String(i.productId) === String(item.productId) && i.variantName === item.variantName);
                 if (quoteItem) {
                     quoteItem.purchasePrice = avgPurchasePrice;
                     quoteItem.purchaseSetId = selectedSetId;
-                    quoteItem.purchaseSets = allocatedSets;
+                    quoteItem.purchaseSets = [];
                     quoteItem.variantId = variant._id;
                     quoteItem.sku = String(variant._id);
-                }
-
-                // Calculate safe unit selling price
-                const unitSellingPrice = Math.max(0, Number(item.price || 0) - (qty > 0 ? (Number(item.discount || 0) / qty) : 0));
-
-                // Queue Stock Log (Virtual Category - reserved)
-                stockEntries.push({
-                    quotationId: newQuote.quotationId,
-                    quotationRef: newQuote._id,
-                    type: STOCK_TYPES.RESERVED,
-                    category: "virtual",
-                    variantId: variant._id,
-                    variantName: variant.name,
-                    purchasePrice: avgPurchasePrice,
-                    sellingPrice: unitSellingPrice,
-                    quantity: qty,
-                    previousStock: variant.availableStock + qty,
-                    updatedStock: variant.availableStock,
-                    previousPhysicalStock: variant.totalStock,
-                    updatedPhysicalStock: variant.totalStock,
-                    totalProductStock: currentTotalProductStock,
-                    productId: item.productId
-                });
-            }
-
-            // Write Stock logs and link IDs
-            if (stockEntries.length > 0) {
-                const insertedLogs = await Stock.insertMany(stockEntries, { session });
-                for (const qItem of newQuote.items) {
-                    const matchedLogs = insertedLogs.filter(
-                        log => log.variantId && qItem.variantId && String(log.variantId) === String(qItem.variantId)
-                    );
-                    qItem.stockIds = matchedLogs.map(log => log._id);
                 }
             }
 
@@ -6220,6 +6140,15 @@ const getAllOrdersByUser = asyncHandler(async (req, res) => {
                 }
             }
         })
+        .populate({
+            path: "orders",
+            model: "Order",
+            populate: {
+                path: "returnOrderRef",
+                model: "Order",
+                select: "orderId status orderAmount subtotal discount createdAt"
+            }
+        })
 
     console.log("Orders:", userDetails?.orders?.length)
 
@@ -6228,8 +6157,67 @@ const getAllOrdersByUser = asyncHandler(async (req, res) => {
         throw new ApiError(500, "Something went wrong while fetching the orders")
     }
 
+    // Batch-fetch Paid payments for user's orders to enrich refund details
+    const orderIds = userOrders.map((o) => o._id);
+    const allPaidPayments = orderIds.length > 0
+        ? await Payment.find({
+            orderRef: { $in: orderIds },
+            status: "Paid",
+        })
+            .select("orderRef amount method gateway refundAmount refundStatus refundId refundedAt refundNotes")
+            .sort({ refundedAt: -1, createdAt: -1 })
+            .lean()
+        : [];
+
+    const paymentsByOrderId = new Map();
+    for (const p of allPaidPayments) {
+        const key = String(p.orderRef);
+        if (!paymentsByOrderId.has(key)) paymentsByOrderId.set(key, []);
+        paymentsByOrderId.get(key).push(p);
+    }
+
+    const enrichedOrders = userOrders.map((orderDoc) => {
+        const orderObj = typeof orderDoc.toObject === "function" ? orderDoc.toObject() : orderDoc;
+        const orderPayments = paymentsByOrderId.get(String(orderObj._id)) || [];
+        const totalPaid = orderPayments.length > 0
+            ? orderPayments.reduce((s, p) => s + Number(p.amount || 0), 0)
+            : Number(orderObj.amountPaid || 0);
+        const refundTransactions = orderPayments.filter((p) => Number(p.refundAmount || 0) > 0);
+        const totalRefunded = orderPayments.length > 0
+            ? orderPayments
+                .filter((p) => p.refundStatus !== "Failed")
+                .reduce((s, p) => s + Number(p.refundAmount || 0), 0)
+            : Number(orderObj.refundAmount || 0);
+
+        const activeReturns = (Array.isArray(orderObj.returnOrderRef) ? orderObj.returnOrderRef : [])
+            .filter((ro) => ro && !["Cancelled", "Return Cancelled", "Rejected"].includes(ro.status));
+        const totalReturnedAmount = parseFloat(
+            activeReturns.reduce((s, ro) => s + Number(ro.orderAmount || 0), 0).toFixed(2)
+        );
+        const originalAmount = Number(orderObj.orderAmount || 0);
+        const revisedOrderAmount = parseFloat(Math.max(0, originalAmount - totalReturnedAmount).toFixed(2));
+        const netPaid = parseFloat(Math.max(0, totalPaid - totalRefunded).toFixed(2));
+        const refundDue = totalReturnedAmount > 0
+            ? parseFloat(Math.max(0, netPaid - revisedOrderAmount).toFixed(2))
+            : 0;
+        const balanceDue = parseFloat(Math.max(0, revisedOrderAmount - netPaid).toFixed(2));
+
+        return {
+            ...orderObj,
+            amountPaid: parseFloat(totalPaid.toFixed(2)),
+            grossPaidAmount: parseFloat(totalPaid.toFixed(2)),
+            netPaidAmount: netPaid,
+            totalReturnedAmount,
+            revisedOrderAmount,
+            refundAmount: parseFloat(totalRefunded.toFixed(2)),
+            refundDue,
+            balanceDue,
+            refundTransactions,
+        };
+    });
+
     return res.status(200).json(
-        new ApiResponse(200, userOrders, "Orders fetched successfully")
+        new ApiResponse(200, enrichedOrders, "Orders fetched successfully")
     )
 
 })

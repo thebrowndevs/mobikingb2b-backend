@@ -68,7 +68,94 @@ export const numberToWords = (num) => {
  *    inter-state or missing buyer GSTIN defaults to `IGST`.
  * 5. Tax breakdown table is grouped by HSN/SAC + GST rate.
  */
-export const buildOrderInvoiceData = (order, overridePaidAmount = null) => {
+export const buildOrderInvoiceData = (order, overridePaidAmount = null, options = {}) => {
+    const version = options?.version === "original" ? "original" : "auto";
+    const returnOrders = Array.isArray(options?.returnOrders)
+        ? options.returnOrders.filter((ro) => ro && !["Cancelled", "Return Cancelled", "Rejected"].includes(ro.status))
+        : [];
+
+    const originalItems = Array.isArray(order?.items) ? order.items : [];
+    const originalOrderDiscount = Math.max(0, Number(order?.discount || 0));
+
+    // Compute per-item cumulative returned qty:
+    // When returnOrders are present, ALWAYS aggregate from all non-cancelled returnOrders first (authoritative for multi-PR orders),
+    // falling back to parent item's returnQuantity only when returnOrders is empty.
+    let itemReturnedQtyList;
+    if (returnOrders.length > 0) {
+        const returnedPool = new Map();
+        for (const ro of returnOrders) {
+            for (const rItem of (ro.items || [])) {
+                const key = `${String(rItem?.productId?._id || rItem?.productId)}__${String(rItem?.variantName || "").trim()}__${Boolean(rItem?.isScratchy)}`;
+                returnedPool.set(key, (returnedPool.get(key) || 0) + Math.max(0, Math.floor(Number(rItem?.quantity || 0))));
+            }
+        }
+        itemReturnedQtyList = originalItems.map((item) => {
+            const key = `${String(item?.productId?._id || item?.productId)}__${String(item?.variantName || "").trim()}__${Boolean(item?.isScratchy)}`;
+            const availFromPool = returnedPool.get(key) || 0;
+            if (availFromPool > 0) {
+                const take = Math.min(Number(item?.quantity || 0), availFromPool);
+                returnedPool.set(key, availFromPool - take);
+                return take;
+            }
+            const directReturned = Math.max(0, Math.floor(Number(item?.returnQuantity || 0)));
+            const isCompletedReturn = item?.isReturned || ["Returned", "Partially Returned"].includes(item?.returnStatus);
+            return (directReturned > 0 && isCompletedReturn)
+                ? Math.min(Number(item?.quantity || 0), directReturned)
+                : 0;
+        });
+    } else {
+        itemReturnedQtyList = originalItems.map((item) => {
+            const directReturned = Math.max(0, Math.floor(Number(item?.returnQuantity || 0)));
+            const isCompletedReturn = item?.isReturned || ["Returned", "Partially Returned"].includes(item?.returnStatus);
+            return (directReturned > 0 && isCompletedReturn)
+                ? Math.min(Number(item?.quantity || 0), directReturned)
+                : 0;
+        });
+    }
+
+    const totalReturnedUnits = itemReturnedQtyList.reduce((sum, q) => sum + q, 0);
+    const hasReturns = totalReturnedUnits > 0 || returnOrders.length > 0;
+    const isUpdatedAfterReturn = hasReturns && version !== "original";
+    const returnOrderIds = returnOrders.map((ro) => ro.orderId).filter(Boolean);
+
+    // Original net subtotal (after per-item discounts) for proportional global discount scaling
+    const originalNetSubtotal = originalItems.reduce((sum, item) => {
+        const qty = Number(item?.quantity || 0);
+        const unitNet = Math.max(0, Number(item?.price || 0) - Math.max(0, Number(item?.discount || 0)));
+        return sum + unitNet * qty;
+    }, 0);
+
+    // Build effective items & prorated global discount for updated post-return bill
+    let effectiveItems = originalItems;
+    let effectiveOrderDiscount = originalOrderDiscount;
+    let deliveryNote = "";
+
+    if (isUpdatedAfterReturn) {
+        effectiveItems = originalItems
+            .map((item, idx) => {
+                const returnedQty = itemReturnedQtyList[idx] || 0;
+                const remainingQty = Math.max(0, Number(item?.quantity || 0) - returnedQty);
+                if (remainingQty <= 0) return null;
+                return {
+                    ...(typeof item?.toObject === "function" ? item.toObject() : item),
+                    quantity: remainingQty,
+                };
+            })
+            .filter(Boolean);
+
+        const remainingNetSubtotal = effectiveItems.reduce((sum, item) => {
+            const qty = Number(item?.quantity || 0);
+            const unitNet = Math.max(0, Number(item?.price || 0) - Math.max(0, Number(item?.discount || 0)));
+            return sum + unitNet * qty;
+        }, 0);
+
+        effectiveOrderDiscount = originalNetSubtotal > 0 && originalOrderDiscount > 0
+            ? round2((originalOrderDiscount * remainingNetSubtotal) / originalNetSubtotal)
+            : 0;
+
+        deliveryNote = `Revised GST bill generated after partial return of ${totalReturnedUnits} unit(s).${returnOrderIds.length > 0 ? ` Return Order(s): ${returnOrderIds.join(", ")}.` : ""}`;
+    }
+
     const invoiceDate = order?.createdAt
         ? new Date(order.createdAt).toLocaleDateString("en-IN", {
             day: "2-digit",
@@ -82,9 +169,9 @@ export const buildOrderInvoiceData = (order, overridePaidAmount = null) => {
     const isIntraState = hasBuyerGst && buyerGst.slice(0, 2) === SELLER_DETAILS.stateCode;
     const taxMode = isIntraState ? "CGST_SGST" : "IGST";
 
-    const rawItems = Array.isArray(order?.items) ? order.items : [];
+    const rawItems = effectiveItems;
     const hasItemDiscount = rawItems.some((item) => Number(item?.discount || 0) > 0);
-    const orderDiscount = Math.max(0, Number(order?.discount || 0));
+    const orderDiscount = Math.max(0, Number(effectiveOrderDiscount || 0));
     const hasOrderDiscount = orderDiscount > 0;
 
     // Step 1: Per-item discount (GST-inclusive)
@@ -257,11 +344,19 @@ export const buildOrderInvoiceData = (order, overridePaidAmount = null) => {
     const totalAmount = Math.round(rawTotal);
     const roundOff = round2(totalAmount - rawTotal);
 
-    const paidAmount = round2(
+    const grossPaidAmount = round2(
         overridePaidAmount !== null && overridePaidAmount !== undefined
             ? Number(overridePaidAmount)
             : Number(order?.amountPaid ?? order?.paidAmount ?? 0)
     );
+    const totalRefunded = round2(Math.max(0, Number(options?.refundedAmount ?? order?.refundAmount ?? 0)));
+    const netPaidAmount = round2(Math.max(0, grossPaidAmount - totalRefunded));
+
+    // Updated Bill shows Net Paid (totalPaid - totalRefunded) + Refundable (if excess paid not yet refunded);
+    // Original Bill shows Original Paid + Refunded (only when totalRefunded > 0).
+    const paidAmount = isUpdatedAfterReturn ? netPaidAmount : grossPaidAmount;
+    const refundableAmount = isUpdatedAfterReturn ? round2(Math.max(0, netPaidAmount - totalAmount)) : 0;
+    const refundedAmount = !isUpdatedAfterReturn ? totalRefunded : 0;
     const balanceAmount = round2(Math.max(0, totalAmount - paidAmount));
     const totalQty = processedItems.reduce((sum, item) => sum + item.quantity, 0);
     const totalDiscountExcl = round2(processedItems.reduce((sum, item) => sum + item.totalDiscountExcl, 0));
@@ -288,6 +383,16 @@ export const buildOrderInvoiceData = (order, overridePaidAmount = null) => {
         hasItemDiscount,
         hasOrderDiscount,
         hasAnyDiscount: hasItemDiscount || hasOrderDiscount,
+        hasReturns,
+        isUpdatedAfterReturn,
+        billVersion: isUpdatedAfterReturn ? "updated" : "original",
+        deliveryNote,
+        returnedSummary: hasReturns
+            ? {
+                totalReturnedUnits,
+                returnOrderIds,
+            }
+            : null,
         items,
         taxTable,
         summary: {
@@ -302,7 +407,10 @@ export const buildOrderInvoiceData = (order, overridePaidAmount = null) => {
             deliveryCharge: round2(deliveryCharge),
             roundOff,
             totalAmount,
+            grossPaidAmount,
             paidAmount,
+            refundedAmount,
+            refundableAmount,
             balanceAmount,
             amountInWords: `Rupees ${numberToWords(totalAmount)} Only`,
         },
